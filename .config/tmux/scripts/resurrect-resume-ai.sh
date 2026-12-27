@@ -1,15 +1,16 @@
 #!/bin/sh
-# tmux-resurrect post-save hook: rewrite every pane running claude or codex so it
+# tmux-resurrect post-save hook: rewrite every pane running claude, codex or agy so it
 # is restored as a resume of THAT pane's exact session, identified per running
 # process rather than per directory (several sessions may share a directory).
 #
 # Enable with:
-#   set -g @resurrect-processes 'claude codex'
+#   set -g @resurrect-processes 'claude codex agy'
 #   set -g @resurrect-hook-post-save-all '~/.config/tmux/scripts/resurrect-resume-ai.sh'
 #
 # claude: each live process records ~/.claude/sessions/<pid>.json with its
 #   sessionId and its tmux pane (authoritative even when claude is re-parented).
 # codex: each live process keeps its rollout .jsonl open; the uuid is in the name.
+# agy: each live process holds presence/<uuid>.lock for its conversation.
 
 set -u
 uuid_ere='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
@@ -40,14 +41,14 @@ for json in "$HOME"/.claude/sessions/*.json; do
   awk -F '\t' -v id="$paneid" -v cmd="claude --resume $sid" '$1==id {print $2"\t"$3"\t"$4"\t"cmd}' "$panes" >> "$map"
 done
 
-# codex: the pane's own process keeps its rollout open.
+# codex / agy: the pane's own process keeps its session file open.
 descend_codex() {
   queue=$1
   while [ -n "$queue" ]; do
     next=
     for pid in $queue; do
       case "$(ps -o command= -p "$pid" 2>/dev/null | awk '{print $1}')" in
-        codex|*/codex) printf '%s\n' "$pid"; return 0 ;;
+        codex|*/codex|agy|*/agy) printf '%s\n' "$pid"; return 0 ;;
       esac
       next="$next $(pgrep -P "$pid" 2>/dev/null | tr '\n' ' ')"
     done
@@ -57,8 +58,11 @@ descend_codex() {
 while IFS='	' read -r paneid s w p pane_pid; do
   cpid=$(descend_codex "$pane_pid")
   [ -n "$cpid" ] || continue
-  uuid=$(lsof -p "$cpid" 2>/dev/null | grep -oE "rollout-[0-9T-]*-$uuid_ere\.jsonl" | grep -oE "$uuid_ere" | head -1)
+  open=$(lsof -p "$cpid" 2>/dev/null)
+  uuid=$(printf '%s\n' "$open" | grep -oE "rollout-[0-9T-]*-$uuid_ere\.jsonl" | grep -oE "$uuid_ere" | head -1)
   [ -n "$uuid" ] && printf '%s\t%s\t%s\tcodex resume %s\n' "$s" "$w" "$p" "$uuid" >> "$map"
+  uuid=$(printf '%s\n' "$open" | grep -oE "presence/$uuid_ere\.lock" | grep -oE "$uuid_ere" | head -1)
+  [ -n "$uuid" ] && printf '%s\t%s\t%s\tagy --conversation %s\n' "$s" "$w" "$p" "$uuid" >> "$map"
 done < "$panes"
 
 tmp=$(mktemp "${TMPDIR:-/tmp}/tmmx-resurrect.XXXXXX") || { rm -f "$map" "$panes"; exit 1; }
