@@ -9,7 +9,8 @@
 #
 # claude: each live process records ~/.claude/sessions/<pid>.json with its
 #   sessionId and its tmux pane (authoritative even when claude is re-parented).
-# codex: each live process keeps its rollout .jsonl open; the uuid is in the name.
+# codex: the thread in ~/.codex/state_*.sqlite for the pane's cwd, created after
+#   that codex started (or the id already in `codex resume <id>`). Needs sqlite3.
 # agy: each live process holds presence/<uuid>.lock for its conversation.
 
 set -u
@@ -55,14 +56,28 @@ descend_codex() {
     queue=$next
   done
 }
+codex_thread() {
+  db=$(ls -t "$HOME"/.codex/state_*.sqlite 2>/dev/null | head -1)
+  [ -n "$db" ] && command -v sqlite3 >/dev/null 2>&1 || return 0
+  cwd=$(readlink "/proc/$1/cwd" 2>/dev/null || lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
+  cwd=$(printf '%s' "$cwd" | sed "s/'/''/g")
+  age=$(ps -o etime= -p "$1" | awk '{ d = 0; if (index($1, "-")) { split($1, a, "-"); d = a[1]; $1 = a[2] } n = split($1, t, ":"); s = 0; for (i = 1; i <= n; i++) s = s * 60 + t[i]; print d * 86400 + s }')
+  start=$(( $(date +%s) - age - 5 ))
+  sqlite3 "$db" "select id from threads where archived = 0 and cwd = '$cwd' and created_at >= $start and source not like '%subagent%' order by recency_at desc limit 1"
+}
 while IFS='	' read -r paneid s w p pane_pid; do
   cpid=$(descend_codex "$pane_pid")
   [ -n "$cpid" ] || continue
-  open=$(lsof -p "$cpid" 2>/dev/null)
-  uuid=$(printf '%s\n' "$open" | grep -oE "rollout-[0-9T-]*-$uuid_ere\.jsonl" | grep -oE "$uuid_ere" | head -1)
-  [ -n "$uuid" ] && printf '%s\t%s\t%s\tcodex resume %s\n' "$s" "$w" "$p" "$uuid" >> "$map"
-  uuid=$(printf '%s\n' "$open" | grep -oE "presence/$uuid_ere\.lock" | grep -oE "$uuid_ere" | head -1)
-  [ -n "$uuid" ] && printf '%s\t%s\t%s\tagy --conversation %s\n' "$s" "$w" "$p" "$uuid" >> "$map"
+  args=$(ps -o command= -p "$cpid" 2>/dev/null)
+  case "$args" in
+    agy*|*/agy*)
+      uuid=$(lsof -p "$cpid" 2>/dev/null | grep -oE "presence/$uuid_ere\.lock" | grep -oE "$uuid_ere" | head -1)
+      [ -n "$uuid" ] && printf '%s\t%s\t%s\tagy --conversation %s\n' "$s" "$w" "$p" "$uuid" >> "$map" ;;
+    *)
+      uuid=$(printf '%s\n' "$args" | grep -oE "$uuid_ere" | head -1)
+      [ -n "$uuid" ] || uuid=$(codex_thread "$cpid")
+      [ -n "$uuid" ] && printf '%s\t%s\t%s\tcodex resume %s\n' "$s" "$w" "$p" "$uuid" >> "$map" ;;
+  esac
 done < "$panes"
 
 tmp=$(mktemp "${TMPDIR:-/tmp}/tmmx-resurrect.XXXXXX") || { rm -f "$map" "$panes"; exit 1; }
